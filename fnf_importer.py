@@ -222,7 +222,135 @@ def _authored_chart_patterns(player_notes: Sequence[dict]) -> dict:
         "peak_5s_nps": _peak_nps_from_times(times, 5000.0),
     }
 
+
+def _normalize_codename_chart(data: dict, source_name: str, key_count_override: Optional[int]) -> dict:
+    """Adapt Codename's timeline-based strumlines to regular timed FNF sections."""
+    strumlines = data.get("strumLines")
+    if not isinstance(strumlines, list):
+        raise ValueError("Codename chart is missing strumLines.")
+
+    key_count = key_count_override or 4
+    if key_count not in SUPPORTED_KEY_COUNTS:
+        raise ValueError("Only 4K through 9K charts are supported.")
+
+    collected = []
+    for line_index, line in enumerate(strumlines):
+        if not isinstance(line, dict):
+            continue
+        line_type = line.get("type")
+        position = str(line.get("position", "")).casefold()
+        if line_type == 1 or position == "boyfriend":
+            owner = "player"
+        elif line_type == 0 or position == "dad":
+            owner = "opponent"
+        else:
+            if line.get("notes"):
+                raise ValueError(f"Unsupported nonempty Codename strumline {line_index} (type {line_type}).")
+            continue
+        for note in line.get("notes", []) or []:
+            if not isinstance(note, dict):
+                continue
+            time = float(note["time"])
+            lane = int(note["id"])
+            sustain = float(note.get("sLen", 0) or 0)
+            if not (math.isfinite(time) and time >= 0 and math.isfinite(sustain) and sustain >= 0
+                    and 0 <= lane < key_count):
+                raise ValueError(f"Invalid Codename note in strumline {line_index}.")
+            collected.append((time, owner, lane, sustain, note))
+
+    if not collected:
+        raise ValueError("Codename chart contains no playable notes.")
+
+    # Codename charts may not include BPM in the chart JSON. Prefer explicit
+    # metadata; otherwise accept only a clearly identifiable regular step grid.
+    bpm_value = data.get("bpm") or data.get("BPM")
+    if bpm_value is not None:
+        bpm = float(bpm_value)
+        if not math.isfinite(bpm) or bpm <= 0:
+            raise ValueError("Invalid Codename BPM.")
+    else:
+        times = sorted({round(item[0], 6) for item in collected})
+        candidates = []
+        for doubled in range(120, 601):
+            candidate = doubled / 2
+            step_ms = 15000.0 / candidate
+            aligned = sum(
+                min(abs(t / step_ms - round(t / step_ms)), 1.0) * step_ms <= 2.0
+                for t in times
+            )
+            candidates.append((aligned / len(times), candidate))
+        candidates.sort(reverse=True)
+        score, bpm = candidates[0]
+        runner_up = max((s for s, candidate in candidates[1:]
+                         if abs(candidate - bpm) > 0.51), default=0.0)
+        if score < 0.7 or score - runner_up < 0.05:
+            raise ValueError(
+                "Codename chart has no BPM metadata and its tempo is ambiguous. "
+                "Provide the song BPM in the chart JSON before importing."
+            )
+
+    duration = 240000.0 / bpm
+    last_time = max(item[0] for item in collected)
+    if isinstance(data.get("events"), list):
+        last_time = max([last_time] + [
+            float(event["time"]) for event in data["events"]
+            if isinstance(event, dict) and isinstance(event.get("time"), (int, float))
+            and math.isfinite(event["time"])
+        ])
+    count = int(math.floor(last_time / duration)) + 1
+    if count > 10001:
+        raise ValueError("Codename chart exceeds the 10001-section limit.")
+    buckets = [[] for _ in range(count)]
+    for time, owner, lane, sustain, original in collected:
+        index = min(count - 1, int(math.floor((time + 0.000001) / duration)))
+        buckets[index].append((time, owner, lane, sustain, original))
+
+    note_types = data.get("noteTypes") or []
+    sections = []
+    for bucket in buckets:
+        player_count = sum(owner == "player" for _, owner, _, _, _ in bucket)
+        opponent_count = len(bucket) - player_count
+        must_hit = player_count > opponent_count
+        section_notes = []
+        for time, owner, lane, sustain, original in bucket:
+            encoded_lane = lane + (key_count if (owner == "player") != must_hit else 0)
+            raw_type = original.get("type", 0)
+            if isinstance(raw_type, int) and raw_type > 0:
+                note_type = str(note_types[raw_type - 1]) if raw_type <= len(note_types) else str(raw_type)
+            else:
+                note_type = "" if raw_type in (0, None) else str(raw_type)
+            section_notes.append([time, encoded_lane, sustain, note_type])
+        sections.append({"mustHitSection": must_hit, "lengthInSteps": 16,
+                         "sectionNotes": section_notes})
+
+    events = []
+    for event in data.get("events", []) or []:
+        if not isinstance(event, dict) or not isinstance(event.get("time"), (int, float)):
+            continue
+        params = event.get("params") or []
+        if not isinstance(params, list):
+            params = [params]
+        events.append([event["time"], [[str(event.get("name", "Unknown Event")), *params]]])
+
+    converted = {"song": {
+        "song": data.get("songName") or Path(source_name).stem,
+        "bpm": bpm, "speed": data.get("scrollSpeed"),
+        "stage": data.get("stage"), "notes": sections, "events": events,
+        "keyCount": key_count,
+    }}
+    bundle = normalize_fnf_chart(converted, source_name, key_count_override=key_count)
+    bundle["summary"]["format"] = "fnf_codename"
+    bundle["summary"]["bpm_inferred"] = bpm_value is None
+    bundle["song_metadata"] = {
+        key: value for key, value in data.items()
+        if key not in {"strumLines", "events"}
+    }
+    return bundle
+
+
 def normalize_fnf_chart(data: dict, source_name: str, key_count_override: Optional[int] = None) -> dict:
+    if data.get("codenameChart") is True or isinstance(data.get("strumLines"), list):
+        return _normalize_codename_chart(data, source_name, key_count_override)
     root, song = _unwrap_song(data)
     key_count = key_count_override or _infer_key_count(song)
     if key_count not in SUPPORTED_KEY_COUNTS:
