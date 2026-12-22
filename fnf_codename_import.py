@@ -170,6 +170,108 @@ def _timing_at(rows: list[dict], time_ms: float, base_bpm: float) -> tuple[int, 
     return section_index, bpm
 
 
+def _infer_codename_bpm(notes: list[dict], events: list[dict]) -> float:
+    """Infer a constant BPM only when the authored timestamps identify a clear grid."""
+    bpm_event_times = [
+        float(event["time_ms"]) for event in events
+        if "bpm" in str(event.get("name") or "").casefold()
+    ]
+    limit = min(bpm_event_times, default=float("inf"))
+    times = sorted({
+        round(float(note["time_ms"]), 6) for note in notes
+        if float(note["time_ms"]) < limit
+    })
+    if len(times) < 8:
+        raise ValueError("Codename chart has no BPM metadata and too few notes to infer the tempo.")
+    candidates = []
+    for half_bpm in range(120, 601):
+        bpm = half_bpm / 2.0
+        step = 15000.0 / bpm
+        matched = sum(
+            abs(time / step - round(time / step)) * step <= 2.0
+            for time in times
+        )
+        candidates.append((matched / len(times), bpm))
+    candidates.sort(reverse=True)
+    score, winner = candidates[0]
+    # Rhythmic subdivisions can also match a related BPM. Reject uncertain guesses.
+    second_score = candidates[1][0]
+    if score < 0.70 or score - second_score < 0.05:
+        raise ValueError(
+            "Codename chart has no reliable BPM metadata. "
+            "Supply the correct 'bpm' value in the chart JSON to export timed sections."
+        )
+    return winner
+
+
+def _rebuild_codename_sections(
+    notes: list[dict], events: list[dict], initial_bpm: float, timing: list[dict]
+) -> list[dict]:
+    """Build contiguous FNF 16-step sections from the Codename timeline."""
+    import math
+
+    if not (math.isfinite(initial_bpm) and initial_bpm > 0):
+        raise ValueError("A valid Codename BPM is required to reconstruct sections.")
+
+    changes = []
+    for row in timing:
+        time = float(row.get("time_ms") or 0.0)
+        bpm = float(row.get("bpm") or 0.0)
+        if time > 0.001:
+            changes.append((time, bpm))
+    changes.sort()
+
+    latest = max(
+        [0.0] + [float(note["time_ms"]) for note in notes]
+        + [float(event["time_ms"]) for event in events]
+    )
+    rows = []
+    start = 0.0
+    bpm = initial_bpm
+    change_at = 0
+    while start <= latest + 0.001:
+        while change_at < len(changes) and abs(changes[change_at][0] - start) <= 1.0:
+            bpm = changes[change_at][1]
+            change_at += 1
+        duration = 240000.0 / bpm
+        end = start + duration
+        if change_at < len(changes) and changes[change_at][0] < end - 1.0:
+            raise ValueError(
+                "Codename BPM change at %.3f ms is not on a 16-step section boundary; "
+                "cannot reconstruct faithful sections." % changes[change_at][0]
+            )
+        rows.append({
+            "section_index": len(rows),
+            "bpm": bpm,
+            "change_bpm": len(rows) > 0 and bpm != rows[-1]["bpm"],
+            "must_hit_section": False,
+            "length_in_steps": 16,
+        })
+        if len(rows) > 10001:
+            raise ValueError("Codename chart exceeds the 10001-section limit.")
+        start = end
+
+    buckets = [[] for _ in rows]
+    section = 0
+    start = 0.0
+    for note in notes:
+        time = float(note["time_ms"])
+        while section + 1 < len(rows) and time >= start + 240000.0 / rows[section]["bpm"] - 0.001:
+            start += 240000.0 / rows[section]["bpm"]
+            section += 1
+        note["section_index"] = section
+        note["bpm"] = rows[section]["bpm"]
+        buckets[section].append(note)
+
+    for index, bucket in enumerate(buckets):
+        player = sum(note["owner"] == "player" for note in bucket)
+        opponent = len(bucket) - player
+        rows[index]["must_hit_section"] = player > opponent
+        for note in bucket:
+            note["must_hit_section"] = rows[index]["must_hit_section"]
+    return rows
+
+
 def normalize_codename_chart(data: dict, source_name: str, key_count_override: Optional[int] = None) -> dict:
     if not _codename_chart(data):
         raise ValueError("This does not look like a Codename Engine chart.")
@@ -221,6 +323,10 @@ def normalize_codename_chart(data: dict, source_name: str, key_count_override: O
             })
 
     notes.sort(key=lambda row: (float(row["time_ms"]), int(row["raw_lane"]), int(row["strumline_index"])))
+    inferred_bpm = base_bpm <= 0
+    if inferred_bpm:
+        base_bpm = _infer_codename_bpm(notes, events)
+    sections = _rebuild_codename_sections(notes, events, base_bpm, sections)
     event_type_counts = Counter(str(row["name"]) for row in events)
     player_notes = [row for row in notes if row["owner"] == "player"]
     opponent_notes = [row for row in notes if row["owner"] == "opponent"]
@@ -247,6 +353,7 @@ def normalize_codename_chart(data: dict, source_name: str, key_count_override: O
         "song_id": _slug(song_name),
         "key_count": key_count,
         "base_bpm": base_bpm,
+        "bpm_inferred": inferred_bpm,
         "scroll_speed": data.get("scrollSpeed", data.get("speed")),
         "stage": data.get("stage"),
         "player1": data.get("player1"),
