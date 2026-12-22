@@ -379,7 +379,7 @@ def normalize_codename_chart(data: dict, source_name: str, key_count_override: O
         "player_peak_2s_nps": patterns["peak_2s_nps"],
         "player_peak_5s_nps": patterns["peak_5s_nps"],
         "max_events_same_timestamp": max(stack_counts.values(), default=0),
-        "dynamic_bpm": len(sections) > (1 if base_bpm > 0 else 0),
+        "dynamic_bpm": any(row["change_bpm"] for row in sections),
         "bpm_changes": [row for row in sections if row["change_bpm"]],
         "raw_lane_counts": {str(key): value for key, value in sorted(raw_lane_counts.items())},
         "note_type_counts": dict(note_type_counts),
